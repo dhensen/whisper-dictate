@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Whisper Dictate
+GenericName=Dictation History
+Comment=Tray icon and history for whisper-dictate
+Exec=whisper-dictate-tray
+Icon=audio-input-microphone
+Categories=Utility;Accessibility;
+StartupNotify=false

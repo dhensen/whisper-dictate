@@ -102,7 +102,14 @@ bind = , F9, exec, whisper-dictate-toggle
 
 ## Configuration
 
-Set these environment variables to override the defaults:
+Settings are read from `~/.config/whisper-dictate/config`, one `NAME=value` per line:
+
+```bash
+WHISPER_DICTATE_LANG=nl
+WHISPER_DICTATE_OUTPUT=auto
+```
+
+An environment variable of the same name overrides the file. The file is the more reliable place, because desktop hotkeys usually don't pass your shell's environment along.
 
 | Variable                    | Default          | Description                                             |
 | --------------------------- | ---------------- | ------------------------------------------------------- |
@@ -112,7 +119,41 @@ Set these environment variables to override the defaults:
 | `WHISPER_DICTATE_KEY_DELAY` | `4`              | ydotool key delay/hold in ms; raise if characters drop  |
 | `WHISPER_DICTATE_PORT`      | `8178`           | Local port for the temporary `whisper-server`           |
 | `WHISPER_DICTATE_VAD_MODEL` | `~/.local/share/whisper-dictate/ggml-silero-v5.1.2.bin` | Optional Silero VAD model (see below) |
+| `WHISPER_DICTATE_OUTPUT`    | `type`           | `type`, `paste` or `auto` (see [Output mode](#output-mode)) |
+| `WHISPER_DICTATE_PASTE_MIN_CHARS` | `200`      | With `auto`: paste text of at least this many characters |
+| `WHISPER_DICTATE_PASTE_KEY` | `shift+insert`   | Paste shortcut to send: `shift+insert`, `ctrl+v` or `ctrl+shift+v` |
+| `WHISPER_DICTATE_HOOK`      | `~/.config/whisper-dictate/hook` | Executable that rewrites the text (see [Hook](#hook)) |
+| `WHISPER_DICTATE_HISTORY`   | `1`              | `0` to keep no history                                  |
+| `WHISPER_DICTATE_HISTORY_MAX` | `1000`         | Number of history entries to keep; `0` for no limit     |
+| `WHISPER_DICTATE_KEEP_AUDIO` | `0`             | `1` to keep every recording (see [Keeping recordings](#keeping-recordings)) |
 
+### Output mode
+
+By default the text is typed key by key with `ydotool`. That works everywhere but takes a while for long dictations. With `WHISPER_DICTATE_OUTPUT=paste` the text is put on the clipboard and pasted instead, which is instant and doesn't depend on your keyboard layout. `auto` types short texts and pastes those of `WHISPER_DICTATE_PASTE_MIN_CHARS` characters or more.
+
+Pasting needs `wl-clipboard` (Wayland); without it the text is typed:
+
+```bash
+sudo pacman -S wl-clipboard
+```
+
+The default paste shortcut is Shift+Insert, which works in both graphical applications and terminals. Afterwards the previous clipboard content is put back. Only one format of it is restored, plain text if there was any, so formatting of copied rich text is lost.
+
+### Hook
+
+To change the text before it is output, put an executable at `~/.config/whisper-dictate/hook`. It receives the transcript on stdin and what it prints replaces it. Printing nothing outputs nothing. If the hook fails or takes longer than 30 seconds, the original text is used. `WHISPER_DICTATE_LANG` is set in its environment.
+
+```bash
+#!/bin/bash
+# Write out a few spoken commands.
+sed -E 's/ ?\bnew line\b[.,]? ?/\n/gi; s/\bsmiley face\b/:)/gi'
+```
+
+```bash
+chmod +x ~/.config/whisper-dictate/hook
+```
+
+### Voice activity detection (optional, recommended)
 ### Voice activity detection (optional, recommended)
 
 With a Silero VAD model in place, silence is skipped before transcription, which stops Whisper from hallucinating text during pauses:
@@ -123,12 +164,56 @@ curl -L -o ~/.local/share/whisper-dictate/ggml-silero-v5.1.2.bin \
   https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
 ```
 
+## History and recovery
+
+Everything below is stored in `~/.local/share/whisper-dictate/`, readable only by you.
+
+### Last transcript
+
+The most recent transcript is saved to `last.txt` before it is typed, so nothing is lost when the text lands in the wrong window or typing fails. To output it again at the cursor:
+
+```bash
+whisper-dictate-toggle --last
+```
+
+This is worth binding to a second hotkey.
+
+### History
+
+Every dictation is appended to `history.jsonl`, one JSON object per line with the time, the text, the length of the recording and, if a hook changed the text, the original as `raw`. Set `WHISPER_DICTATE_HISTORY=0` to turn it off.
+
+### Tray icon and history window
+
+`whisper-dictate-tray` puts a microphone icon in the system tray, which turns into a record icon while dictation is on. Clicking it opens the history, where you can search, copy, replay and delete past dictations and switch keeping recordings on or off. The context menu can start and stop dictation and copy the last transcript.
+
+It needs `python-gobject` and `gtk4`, and a tray that supports StatusNotifierItem (KDE Plasma, waybar, ...).
+
+The tray only runs when you start it; nothing launches it automatically. Run `whisper-dictate-tray` or pick "Whisper Dictate" from the application launcher. It opens the history window and stays in the tray until you choose Quit from its menu; closing the window only hides it.
+
+To start it hidden in the tray with every session, add an autostart entry:
+
+```bash
+mkdir -p ~/.config/autostart
+sed 's/^Exec=.*/Exec=whisper-dictate-tray --hidden/' \
+    /usr/share/applications/whisper-dictate-tray.desktop \
+    > ~/.config/autostart/whisper-dictate-tray.desktop
+```
+
+The tray is optional. Without it, dictation and the history file work the same, and running `whisper-dictate-tray` opens the history window on its own.
+
+### Keeping recordings
+
+Recordings are deleted after transcription. To keep them, for example to build a dataset for fine-tuning a model on your voice, set `WHISPER_DICTATE_KEEP_AUDIO=1` or use the switch in the history window. Each recording is then saved as `audio/<date>-<time>.wav` (16 kHz mono) with its transcript next to it as a `.txt` file, and the history entry points to it.
+
+Deleting a history entry in the window deletes its recording too. Recordings are never removed automatically, so they stay when old entries drop out of the history.
+
 ## How it works
 
 1. `pw-record` captures microphone audio (16 kHz mono) to a temporary WAV file, while `whisper-server` loads the model onto the GPU in the background
 2. On the second toggle, the recorder is stopped and the whole recording is sent to the local server for transcription in one pass, after which the server exits
 3. Non-speech annotations such as `[BLANK_AUDIO]` or `(music)` are stripped
-4. `ydotool type` simulates keyboard input to type the transcription at your cursor
+4. The text is passed through the hook, if there is one, and saved
+5. `ydotool type` simulates keyboard input to type the transcription at your cursor, or the text is pasted from the clipboard
 
 The recorder and server run as transient systemd user units (`whisper-dictate-rec`, `whisper-dictate-server`) so they survive the hotkey launcher. Logs from the server are in `$XDG_RUNTIME_DIR/whisper-dictate/server.log`.
 

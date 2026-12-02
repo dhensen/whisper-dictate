@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""Tray icon and history window for whisper-dictate.
+
+Sits in the system tray (StatusNotifierItem: KDE Plasma, waybar, ...) and
+shows the dictation history that whisper-dictate-toggle writes. From the
+window you can search, copy, replay and delete past dictations and switch
+keeping the recordings on or off.
+
+Usage: whisper-dictate-tray [--hidden]
+
+Starting it a second time opens the history window of the running instance.
+With --hidden it starts in the tray without opening the window (autostart).
+"""
+
+import datetime
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+APP_ID = "io.github.dhensen.WhisperDictate"
+
+_HOME = os.path.expanduser("~")
+CONFIG_FILE = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.join(_HOME, ".config"),
+    "whisper-dictate", "config")
+DATA_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.join(_HOME, ".local", "share"),
+    "whisper-dictate")
+HISTORY_FILE = os.path.join(DATA_DIR, "history.jsonl")
+LAST_FILE = os.path.join(DATA_DIR, "last.txt")
+STATE_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "whisper-dictate")
+HISTORY_LOCK = os.path.join(STATE_DIR, "history.lock")
+RECORDING_FILE = os.path.join(STATE_DIR, "recording")
+
+KEEP_AUDIO_KEY = "WHISPER_DICTATE_KEEP_AUDIO"
+
+ICON_IDLE = "audio-input-microphone"
+ICON_RECORDING = "media-record"
+
+CSS = b"""
+.entry-row { padding: 10px 12px; }
+.entry-meta { font-size: 0.85em; }
+"""
+
+
+def toggle_command():
+    """whisper-dictate-toggle, preferring the copy next to this script."""
+    here = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        "whisper-dictate-toggle")
+    if os.access(here, os.X_OK):
+        return here
+    return shutil.which("whisper-dictate-toggle")
+
+
+# --- config file -------------------------------------------------------------
+
+def config_get(key, default=""):
+    """Value of KEY: the environment wins, as it does in the toggle script."""
+    if key in os.environ:
+        return os.environ[key]
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return default
+    for line in lines:
+        name, sep, value = line.strip().partition("=")
+        if sep and name == key:
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            return value
+    return default
+
+
+def config_set(key, value):
+    """Set KEY=VALUE in the config file, keeping every other line."""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    new, done = [], False
+    for line in lines:
+        if line.strip().partition("=")[0] == key:
+            if not done:
+                new.append(f"{key}={value}")
+                done = True
+        else:
+            new.append(line)
+    if not done:
+        new.append(f"{key}={value}")
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(new) + "\n")
+    os.replace(tmp, CONFIG_FILE)
+
+
+# --- history -----------------------------------------------------------------
+
+class Entry:
+    def __init__(self, line):
+        self.line = line
+        try:
+            data = json.loads(line)
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        self.text = str(data.get("text", ""))
+        self.audio = data.get("audio") if isinstance(data.get("audio"), str) else None
+        self.duration = data.get("duration")
+        try:
+            self.time = datetime.datetime.fromisoformat(str(data.get("time", "")))
+        except ValueError:
+            self.time = None
+
+    def when(self):
+        if self.time is None:
+            return ""
+        today = datetime.datetime.now(self.time.tzinfo).date()
+        if self.time.date() == today:
+            return self.time.strftime("Today %H:%M")
+        if self.time.date() == today - datetime.timedelta(days=1):
+            return self.time.strftime("Yesterday %H:%M")
+        return self.time.strftime("%Y-%m-%d %H:%M")
+
+    def length(self):
+        if not isinstance(self.duration, (int, float)):
+            return ""
+        secs = int(round(self.duration))
+        return f"{secs // 60}:{secs % 60:02d}"
+
+    def audio_files(self):
+        if not self.audio:
+            return []
+        return [self.audio, os.path.splitext(self.audio)[0] + ".txt"]
+
+
+def load_history():
+    """Entries, newest first."""
+    try:
+        with open(HISTORY_FILE, encoding="utf-8", errors="replace") as f:
+            lines = [line for line in f.read().splitlines() if line.strip()]
+    except OSError:
+        return []
+    entries = [Entry(line) for line in lines]
+    return [e for e in reversed(entries) if e.text]
+
+
+def rewrite_history(keep):
+    """Rewrite the history file with only the lines keep(line) accepts.
+
+    Holds the lock the toggle script takes when appending, so an entry
+    written meanwhile is not lost.
+    """
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(HISTORY_LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(HISTORY_FILE, encoding="utf-8", errors="surrogateescape") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return
+        tmp = HISTORY_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with open(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            for line in lines:
+                if keep(line):
+                    f.write(line + "\n")
+        os.replace(tmp, HISTORY_FILE)
+
+
+def remove_files(paths):
+    for path in paths:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+# --- tray icon ---------------------------------------------------------------
+
+SNI_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="i" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus"><arg type="s"/></signal>
+  </interface>
+</node>
+"""
+
+MENU_XML = """
+<node>
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconThemePath" type="as" access="read"/>
+    <method name="GetLayout">
+      <arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+      <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/>
+    </method>
+    <method name="GetGroupProperties">
+      <arg type="ai" direction="in"/><arg type="as" direction="in"/>
+      <arg type="a(ia{sv})" direction="out"/>
+    </method>
+    <method name="GetProperty">
+      <arg type="i" direction="in"/><arg type="s" direction="in"/>
+      <arg type="v" direction="out"/>
+    </method>
+    <method name="Event">
+      <arg type="i" direction="in"/><arg type="s" direction="in"/>
+      <arg type="v" direction="in"/><arg type="u" direction="in"/>
+    </method>
+    <method name="EventGroup">
+      <arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/>
+    </method>
+    <method name="AboutToShow">
+      <arg type="i" direction="in"/><arg type="b" direction="out"/>
+    </method>
+    <method name="AboutToShowGroup">
+      <arg type="ai" direction="in"/>
+      <arg type="ai" direction="out"/><arg type="ai" direction="out"/>
+    </method>
+    <signal name="ItemsPropertiesUpdated">
+      <arg type="a(ia{sv})"/><arg type="a(ias)"/>
+    </signal>
+    <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+    <signal name="ItemActivationRequested"><arg type="i"/><arg type="u"/></signal>
+  </interface>
+</node>
+"""
+
+SNI_PATH = "/StatusNotifierItem"
+MENU_PATH = "/MenuBar"
+WATCHER = "org.kde.StatusNotifierWatcher"
+
+
+class Tray:
+    """A StatusNotifierItem with a small context menu, spoken over D-Bus.
+
+    GTK 4 has no tray icon of its own; this implements just enough of the
+    StatusNotifierItem and dbusmenu interfaces for a static menu.
+    """
+
+    def __init__(self, conn, on_activate, menu):
+        """menu: list of (label, callback); label None is a separator."""
+        self.conn = conn
+        self.on_activate = on_activate
+        self.items = {i + 1: item for i, item in enumerate(menu)}
+        self.recording = False
+
+        sni = Gio.DBusNodeInfo.new_for_xml(SNI_XML).interfaces[0]
+        dbusmenu = Gio.DBusNodeInfo.new_for_xml(MENU_XML).interfaces[0]
+        conn.register_object(SNI_PATH, sni, self._sni_call, self._sni_get, None)
+        conn.register_object(MENU_PATH, dbusmenu, self._menu_call, self._menu_get, None)
+        # Register now and again whenever a tray host (re)appears.
+        Gio.bus_watch_name_on_connection(
+            conn, WATCHER, Gio.BusNameWatcherFlags.NONE,
+            lambda *_: self._register(), None)
+
+    def _register(self):
+        self.conn.call(
+            WATCHER, "/StatusNotifierWatcher", WATCHER,
+            "RegisterStatusNotifierItem",
+            GLib.Variant("(s)", (self.conn.get_unique_name(),)),
+            None, Gio.DBusCallFlags.NONE, -1, None, self._registered)
+
+    def _registered(self, conn, result):
+        try:
+            conn.call_finish(result)
+        except GLib.Error as err:
+            print(f"whisper-dictate-tray: no tray icon: {err.message}", file=sys.stderr)
+
+    def set_recording(self, recording):
+        if recording == self.recording:
+            return
+        self.recording = recording
+        for signal_name in ("NewIcon", "NewToolTip"):
+            self.conn.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem",
+                                  signal_name, None)
+
+    # StatusNotifierItem
+
+    def _sni_get(self, _conn, _sender, _path, _iface, name):
+        title = "Whisper Dictate"
+        values = {
+            "Category": GLib.Variant("s", "ApplicationStatus"),
+            "Id": GLib.Variant("s", "whisper-dictate"),
+            "Title": GLib.Variant("s", title),
+            "Status": GLib.Variant("s", "Active"),
+            "WindowId": GLib.Variant("i", 0),
+            "IconName": GLib.Variant(
+                "s", ICON_RECORDING if self.recording else ICON_IDLE),
+            "ToolTip": GLib.Variant("(sa(iiay)ss)", (
+                "", [], title,
+                "Recording…" if self.recording else "Click for the dictation history")),
+            "ItemIsMenu": GLib.Variant("b", False),
+            "Menu": GLib.Variant("o", MENU_PATH),
+        }
+        return values.get(name)
+
+    def _sni_call(self, _conn, _sender, _path, _iface, method, _params, invocation):
+        invocation.return_value(None)
+        if method in ("Activate", "SecondaryActivate"):
+            GLib.idle_add(self._run, self.on_activate)
+
+    # dbusmenu
+
+    def _props(self, item_id):
+        label, _callback = self.items[item_id]
+        if label is None:
+            return {"type": GLib.Variant("s", "separator")}
+        return {"label": GLib.Variant("s", label)}
+
+    def _layout(self, item_id):
+        if item_id == 0:
+            children = [self._layout(i) for i in sorted(self.items)]
+            props = {"children-display": GLib.Variant("s", "submenu")}
+        else:
+            children, props = [], self._props(item_id)
+        return GLib.Variant("(ia{sv}av)", (item_id, props, children))
+
+    def _menu_get(self, _conn, _sender, _path, _iface, name):
+        return {
+            "Version": GLib.Variant("u", 3),
+            "TextDirection": GLib.Variant("s", "ltr"),
+            "Status": GLib.Variant("s", "normal"),
+            "IconThemePath": GLib.Variant("as", []),
+        }.get(name)
+
+    def _menu_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        args = params.unpack()
+        if method == "GetLayout":
+            parent = args[0]
+            if parent != 0 and parent not in self.items:
+                invocation.return_dbus_error(
+                    "org.freedesktop.DBus.Error.InvalidArgs", "No such menu item")
+                return
+            invocation.return_value(
+                GLib.Variant.new_tuple(GLib.Variant("u", 1), self._layout(parent)))
+        elif method == "GetGroupProperties":
+            ids = args[0] or sorted(self.items)
+            invocation.return_value(GLib.Variant("(a(ia{sv}))", (
+                [(i, self._props(i)) for i in ids if i in self.items],)))
+        elif method == "GetProperty":
+            value = self._props(args[0]).get(args[1]) if args[0] in self.items else None
+            if value is None:
+                invocation.return_dbus_error(
+                    "org.freedesktop.DBus.Error.InvalidArgs", "No such property")
+            else:
+                invocation.return_value(GLib.Variant("(v)", (value,)))
+        elif method == "Event":
+            invocation.return_value(None)
+            self._event(args[0], args[1])
+        elif method == "EventGroup":
+            invocation.return_value(GLib.Variant("(ai)", ([],)))
+            for item_id, event, _data, _time in args[0]:
+                self._event(item_id, event)
+        elif method == "AboutToShow":
+            invocation.return_value(GLib.Variant("(b)", (False,)))
+        elif method == "AboutToShowGroup":
+            invocation.return_value(GLib.Variant("(aiai)", ([], [])))
+
+    def _event(self, item_id, event):
+        if event == "clicked" and item_id in self.items:
+            callback = self.items[item_id][1]
+            if callback:
+                GLib.idle_add(self._run, callback)
+
+    @staticmethod
+    def _run(callback):
+        callback()
+        return GLib.SOURCE_REMOVE
+
+
+# --- history window ----------------------------------------------------------
+
+class HistoryWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Dictation history")
+        self.set_default_size(640, 720)
+        self.set_icon_name(ICON_IDLE)
+        self.entries = []
+        self.player = None
+        self.playing_button = None
+
+        header = Gtk.HeaderBar()
+        self.set_titlebar(header)
+
+        self.search = Gtk.SearchEntry(placeholder_text="Search dictations")
+        self.search.set_hexpand(True)
+        self.search.set_max_width_chars(40)
+        self.search.connect("search-changed", lambda *_: self.listbox.invalidate_filter())
+        header.set_title_widget(self.search)
+
+        clear = Gtk.Button(icon_name="edit-clear-all-symbolic",
+                           tooltip_text="Clear history")
+        clear.connect("clicked", self.on_clear)
+        header.pack_end(clear)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_child(box)
+
+        option = Gtk.Box(spacing=12, margin_top=10, margin_bottom=10,
+                         margin_start=14, margin_end=14)
+        labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        labels.append(Gtk.Label(label="Keep audio recordings", xalign=0))
+        hint = Gtk.Label(
+            label="Store each recording with its transcript, e.g. as training data",
+            xalign=0, wrap=True)
+        hint.add_css_class("dim-label")
+        hint.add_css_class("entry-meta")
+        labels.append(hint)
+        option.append(labels)
+        self.keep_audio = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.keep_audio.connect("notify::active", self.on_keep_audio)
+        option.append(self.keep_audio)
+        box.append(option)
+        box.append(Gtk.Separator())
+
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.listbox.add_css_class("rich-list")
+        self.listbox.set_filter_func(self.filter_row)
+        placeholder = Gtk.Label(label="No dictations", margin_top=48)
+        placeholder.add_css_class("dim-label")
+        self.listbox.set_placeholder(placeholder)
+        scroll = Gtk.ScrolledWindow(vexpand=True,
+                                    hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(self.listbox)
+        box.append(scroll)
+
+        # Closing only hides the window; the app lives on in the tray.
+        self.connect("close-request", self.on_close)
+        self.reload()
+
+    def on_close(self, _win):
+        self.stop_playback()
+        self.set_visible(False)
+        return True
+
+    def reload(self):
+        self._syncing = True
+        self.keep_audio.set_active(config_get(KEEP_AUDIO_KEY, "0") == "1")
+        # The environment overrides the file, so the switch couldn't change it.
+        self.keep_audio.set_sensitive(KEEP_AUDIO_KEY not in os.environ)
+        self._syncing = False
+
+        self.stop_playback()
+        self.entries = load_history()
+        self.listbox.remove_all()
+        for entry in self.entries:
+            self.listbox.append(self.make_row(entry))
+
+    def make_row(self, entry):
+        row = Gtk.ListBoxRow(activatable=False)
+        row.entry = entry
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.add_css_class("entry-row")
+        row.set_child(box)
+
+        top = Gtk.Box(spacing=4)
+        meta = "  ·  ".join(filter(None, [entry.when(), entry.length()]))
+        meta_label = Gtk.Label(label=meta, xalign=0, hexpand=True)
+        meta_label.add_css_class("dim-label")
+        meta_label.add_css_class("entry-meta")
+        top.append(meta_label)
+
+        if entry.audio and os.path.exists(entry.audio):
+            play = Gtk.Button(icon_name="media-playback-start-symbolic",
+                              tooltip_text="Play recording")
+            play.add_css_class("flat")
+            play.connect("clicked", self.on_play, entry)
+            top.append(play)
+        copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy")
+        copy.add_css_class("flat")
+        copy.connect("clicked", self.on_copy, entry)
+        top.append(copy)
+        delete = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Delete")
+        delete.add_css_class("flat")
+        delete.connect("clicked", self.on_delete, row)
+        top.append(delete)
+        box.append(top)
+
+        text = Gtk.Label(label=entry.text, xalign=0, wrap=True, selectable=True)
+        text.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        box.append(text)
+        return row
+
+    def filter_row(self, row):
+        needle = self.search.get_text().strip().casefold()
+        return not needle or needle in row.entry.text.casefold()
+
+    def on_keep_audio(self, switch, _pspec):
+        if not self._syncing:
+            config_set(KEEP_AUDIO_KEY, "1" if switch.get_active() else "0")
+
+    def on_copy(self, button, entry):
+        self.get_clipboard().set(entry.text)
+        button.set_icon_name("object-select-symbolic")
+        GLib.timeout_add(1200, self._reset_icon, button, "edit-copy-symbolic")
+
+    @staticmethod
+    def _reset_icon(button, icon):
+        button.set_icon_name(icon)
+        return GLib.SOURCE_REMOVE
+
+    def on_delete(self, _button, row):
+        entry = row.entry
+        removed = []
+
+        def keep(line):
+            # Remove one matching line only; identical dictations are separate.
+            if line == entry.line and not removed:
+                removed.append(line)
+                return False
+            return True
+
+        self.stop_playback()
+        rewrite_history(keep)
+        remove_files(entry.audio_files())
+        self.listbox.remove(row)
+
+    def on_clear(self, _button):
+        if not self.entries:
+            return
+        with_audio = any(e.audio for e in self.entries)
+        dialog = Gtk.AlertDialog(
+            message="Clear the dictation history?",
+            detail="This removes all transcripts from the history."
+                   + (" Kept recordings can be deleted along with them." if with_audio else ""))
+        buttons = ["Cancel", "Clear history"]
+        if with_audio:
+            buttons.append("Clear and delete recordings")
+        dialog.set_buttons(buttons)
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+        dialog.choose(self, None, self._clear_chosen)
+
+    def _clear_chosen(self, dialog, result):
+        try:
+            choice = dialog.choose_finish(result)
+        except GLib.Error:
+            return
+        if choice == 0:
+            return
+        entries = load_history()
+        self.stop_playback()
+        rewrite_history(lambda _line: False)
+        if choice == 2:
+            for entry in entries:
+                remove_files(entry.audio_files())
+        self.reload()
+
+    def on_play(self, button, entry):
+        was_playing = self.playing_button is button
+        self.stop_playback()
+        if was_playing:
+            return
+        try:
+            self.player = subprocess.Popen(["pw-play", entry.audio])
+        except OSError:
+            return
+        self.playing_button = button
+        button.set_icon_name("media-playback-stop-symbolic")
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, self.player.pid,
+                             self._playback_done, self.player)
+
+    def _playback_done(self, _pid, _status, player):
+        player.poll()
+        if player is self.player:
+            self.player = None
+            self._reset_play_button()
+
+    def _reset_play_button(self):
+        if self.playing_button is not None:
+            self.playing_button.set_icon_name("media-playback-start-symbolic")
+            self.playing_button = None
+
+    def stop_playback(self):
+        if self.player is not None:
+            self.player.terminate()
+            self.player = None
+        self._reset_play_button()
+
+
+# --- application -------------------------------------------------------------
+
+class App(Gtk.Application):
+    def __init__(self, hidden):
+        super().__init__(application_id=APP_ID)
+        self.start_hidden = hidden
+        self.window = None
+        self.tray = None
+        self.monitors = []
+        self.reload_source = 0
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.hold()  # keep running without a window
+
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        os.makedirs(STATE_DIR, exist_ok=True)
+        os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+
+        self.tray = Tray(self.get_dbus_connection(), self.show_history, [
+            ("Start / stop dictation", self.toggle_dictation),
+            ("Copy last transcript", self.copy_last),
+            (None, None),
+            ("History…", self.show_history),
+            (None, None),
+            ("Quit", self.quit),
+        ])
+        self.tray.set_recording(os.path.exists(RECORDING_FILE))
+
+        self.watch(STATE_DIR, self.on_state_changed)
+        self.watch(DATA_DIR, self.on_data_changed)
+        self.watch(os.path.dirname(CONFIG_FILE), self.on_data_changed, create=False)
+
+    def watch(self, directory, callback, create=True):
+        if not create and not os.path.isdir(directory):
+            return
+        monitor = Gio.File.new_for_path(directory).monitor_directory(
+            Gio.FileMonitorFlags.NONE, None)
+        monitor.connect("changed", callback)
+        self.monitors.append(monitor)
+
+    def on_state_changed(self, _monitor, file, _other, _event):
+        if file.get_basename() == os.path.basename(RECORDING_FILE):
+            self.tray.set_recording(os.path.exists(RECORDING_FILE))
+
+    def on_data_changed(self, _monitor, file, _other, _event):
+        if file.get_basename() not in (os.path.basename(HISTORY_FILE),
+                                       os.path.basename(CONFIG_FILE)):
+            return
+        # Several events arrive per write; reload once they settle.
+        if self.reload_source:
+            GLib.source_remove(self.reload_source)
+        self.reload_source = GLib.timeout_add(200, self.reload_window)
+
+    def reload_window(self):
+        self.reload_source = 0
+        if self.window is not None and self.window.get_visible():
+            self.window.reload()
+        return GLib.SOURCE_REMOVE
+
+    def do_activate(self):
+        # The first activation of an instance started with --hidden only puts
+        # the icon in the tray; any later launch opens the window.
+        if self.start_hidden:
+            self.start_hidden = False
+            return
+        self.show_history()
+
+    def show_history(self):
+        if self.window is None:
+            self.window = HistoryWindow(self)
+        else:
+            self.window.reload()
+        self.window.present()
+
+    def toggle_dictation(self):
+        command = toggle_command()
+        if command:
+            proc = subprocess.Popen([command])
+            # Reap it when it exits.
+            GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid,
+                                 lambda _pid, _status, p: p.poll(), proc)
+
+    def copy_last(self):
+        # A tray menu click gives no window focus, which Wayland requires for
+        # setting the clipboard the normal way; wl-copy doesn't need it.
+        if not os.path.exists(LAST_FILE) or not shutil.which("wl-copy"):
+            self.show_history()
+            return
+        try:
+            with open(LAST_FILE, encoding="utf-8", errors="replace") as f:
+                text = f.read().rstrip("\n")
+        except OSError:
+            return
+        subprocess.run(["wl-copy", "--type", "text/plain"], input=text.encode(),
+                       check=False)
+
+
+def main():
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__.strip())
+        return 0
+    unknown = [a for a in args if a != "--hidden"]
+    if unknown:
+        print(f"whisper-dictate-tray: unknown option: {unknown[0]}", file=sys.stderr)
+        return 2
+    return App(hidden="--hidden" in args).run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

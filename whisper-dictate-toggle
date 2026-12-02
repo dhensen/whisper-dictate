@@ -11,8 +11,37 @@
 # To keep latency low, whisper-server is started together with the recorder so
 # the model is loaded onto the GPU while you are still speaking. When you stop,
 # only the actual transcription remains.
+#
+# Usage: whisper-dictate-toggle          toggle recording
+#        whisper-dictate-toggle --last   output the last transcript again
 
-# Configuration (override via environment variables)
+# Transcripts and recordings are private.
+umask 077
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/whisper-dictate"
+CONFIG_FILE="$CONFIG_DIR/config"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/whisper-dictate"
+
+# Settings come from the environment or, for anything not set there, from
+# KEY=VALUE lines in the config file. Hotkey launchers rarely pass an
+# environment along, and the tray app writes its settings to this file.
+load_config() {
+    local line key value
+    [[ -r "$CONFIG_FILE" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(WHISPER_DICTATE_[A-Z_]+)=(.*)$ ]] || continue
+        key=${BASH_REMATCH[1]}
+        value=${BASH_REMATCH[2]}
+        value=${value%"${value##*[![:space:]]}"}    # trim trailing whitespace
+        if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+            value=${BASH_REMATCH[1]}
+        fi
+        [[ "$value" == "~/"* ]] && value="$HOME/${value#"~/"}"
+        [[ -v "$key" ]] || printf -v "$key" '%s' "$value"
+    done < "$CONFIG_FILE"
+}
+load_config
+
 MODEL="${WHISPER_DICTATE_MODEL:-/usr/share/whisper.cpp-model-large-v3-turbo/ggml-large-v3-turbo.bin}"
 LANGUAGE="${WHISPER_DICTATE_LANG:-en}"      # e.g. "nl", or "auto" to detect
 THREADS="${WHISPER_DICTATE_THREADS:-8}"
@@ -20,7 +49,24 @@ PORT="${WHISPER_DICTATE_PORT:-8178}"        # local whisper-server port
 KEY_DELAY="${WHISPER_DICTATE_KEY_DELAY:-4}" # ms between / holding keys (ydotool default: 20)
 # Optional Silero VAD model: skips silence before transcribing, which avoids
 # Whisper hallucinating text during pauses. Used only if the file exists.
-VAD_MODEL="${WHISPER_DICTATE_VAD_MODEL:-${XDG_DATA_HOME:-$HOME/.local/share}/whisper-dictate/ggml-silero-v5.1.2.bin}"
+VAD_MODEL="${WHISPER_DICTATE_VAD_MODEL:-$DATA_DIR/ggml-silero-v5.1.2.bin}"
+
+# How the text reaches the focused window: "type" simulates keystrokes,
+# "paste" goes through the clipboard (instant, and independent of the
+# keyboard layout), "auto" pastes only text of PASTE_MIN_CHARS or longer.
+OUTPUT="${WHISPER_DICTATE_OUTPUT:-type}"
+PASTE_MIN_CHARS="${WHISPER_DICTATE_PASTE_MIN_CHARS:-200}"
+PASTE_KEY="${WHISPER_DICTATE_PASTE_KEY:-shift+insert}"  # or ctrl+v, ctrl+shift+v
+# Optional executable that rewrites the text before it is output.
+HOOK="${WHISPER_DICTATE_HOOK:-$CONFIG_DIR/hook}"
+HOOK_TIMEOUT=30
+HISTORY="${WHISPER_DICTATE_HISTORY:-1}"                 # 0 to keep no history
+HISTORY_MAX="${WHISPER_DICTATE_HISTORY_MAX:-1000}"      # entries; 0 = unlimited
+KEEP_AUDIO="${WHISPER_DICTATE_KEEP_AUDIO:-0}"           # 1 to keep recordings
+
+LAST_FILE="$DATA_DIR/last.txt"
+HISTORY_FILE="$DATA_DIR/history.jsonl"
+AUDIO_DIR="$DATA_DIR/audio"
 
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/whisper-dictate"
 WAV_FILE="$STATE_DIR/recording"             # path of the WAV being recorded
@@ -39,7 +85,14 @@ OVERLAY_UNIT="whisper-dictate-overlay"
 OVERLAY_BIN="$(dirname "$(readlink -f "$0")")/whisper-dictate-overlay"
 [[ -x "$OVERLAY_BIN" ]] || OVERLAY_BIN=$(command -v whisper-dictate-overlay)
 
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR" "$DATA_DIR"
+
+# The display connection, passed explicitly to transient units; the systemd
+# user manager may not have it in its environment.
+DISPLAY_ENV=()
+for var in WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP; do
+    [[ -n "${!var}" ]] && DISPLAY_ENV+=(-E "$var=${!var}")
+done
 
 notify() {
     # Replace the previous notification instead of stacking new popups.
@@ -60,14 +113,8 @@ stop_units() {
 
 start_overlay() {
     [[ -n "$OVERLAY_BIN" ]] || return 0
-    # Pass the display connection explicitly; the systemd user manager may
-    # not have it in its environment.
-    local env_args=() var
-    for var in WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP; do
-        [[ -n "${!var}" ]] && env_args+=(-E "$var=${!var}")
-    done
     systemd-run --user --quiet --collect --unit="$OVERLAY_UNIT" \
-        "${env_args[@]}" "$OVERLAY_BIN" "$1"
+        "${DISPLAY_ENV[@]}" "$OVERLAY_BIN" "$1"
 }
 
 start_recording() {
@@ -95,8 +142,138 @@ start_recording() {
     notify "Microphone ON" mic-on 3000
 }
 
+# --- post-processing -------------------------------------------------------
+
+# Pipe the text through the user's hook, if there is one. The hook's stdout
+# replaces the text; empty output means "output nothing". If the hook fails
+# or hangs, the original text is used.
+run_hook() {
+    local text=$1 out
+    if [[ ! -f "$HOOK" || ! -x "$HOOK" ]]; then
+        printf '%s' "$text"
+        return 0
+    fi
+    if out=$(printf '%s' "$text" \
+            | WHISPER_DICTATE_LANG="$LANGUAGE" \
+              timeout "$HOOK_TIMEOUT" "$HOOK" 2>"$STATE_DIR/hook.log"); then
+        printf '%s' "$out"
+    else
+        notify "Hook failed, using the original text (see $STATE_DIR/hook.log)" \
+            dialog-warning 4000
+        printf '%s' "$text"
+    fi
+}
+
+json_str() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    s=$(printf '%s' "$s" | tr -d '\000-\037')
+    printf '"%s"' "$s"
+}
+
+# Append one JSON line per dictation: time, text, and where applicable the
+# text before the hook, the kept recording and its length.
+append_history() {
+    local text=$1 raw=$2 audio=$3 duration=$4 entry
+    [[ "$HISTORY" == 1 ]] || return 0
+    entry="{\"time\":$(json_str "$(date -Iseconds)"),\"text\":$(json_str "$text")"
+    [[ "$raw" != "$text" ]] && entry+=",\"raw\":$(json_str "$raw")"
+    [[ -n "$audio" ]] && entry+=",\"audio\":$(json_str "$audio")"
+    [[ -n "$duration" ]] && entry+=",\"duration\":$duration"
+    entry+=",\"lang\":$(json_str "$LANGUAGE"),\"model\":$(json_str "$(basename "$MODEL")")}"
+    (
+        # The tray app takes the same lock when it rewrites the file.
+        flock 8
+        printf '%s\n' "$entry" >> "$HISTORY_FILE"
+        if [[ "$HISTORY_MAX" =~ ^[0-9]+$ ]] && (( HISTORY_MAX > 0 )) \
+            && (( $(wc -l < "$HISTORY_FILE") > HISTORY_MAX )); then
+            tail -n "$HISTORY_MAX" "$HISTORY_FILE" > "$HISTORY_FILE.tmp" \
+                && mv "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+        fi
+    ) 8>"$STATE_DIR/history.lock"
+}
+
+# --- output ----------------------------------------------------------------
+
+type_text() {
+    # Read from stdin so text starting with '-' isn't parsed as an option and
+    # backslashes aren't interpreted as escapes.
+    printf '%s ' "$1" | ydotool type -d "$KEY_DELAY" -H "$KEY_DELAY" -f -
+}
+
+# Serve FILE as the clipboard (or, with --primary, the primary selection).
+# wl-copy keeps running for as long as it owns the selection, so it gets its
+# own transient unit to outlive this script.
+clip_set() {
+    systemd-run --user --quiet --collect "${DISPLAY_ENV[@]}" \
+        -p StandardInput="file:$1" wl-copy --foreground "${@:2}"
+}
+
+# Save the current selection to FILE and print its MIME type; fails if the
+# selection is empty. Only one type is kept: plain text if offered.
+clip_save() {
+    local file=$1 type types
+    shift
+    types=$(wl-paste "$@" --list-types 2>/dev/null) || return 1
+    type=$(grep -m1 -E '^text/plain(;charset=utf-8)?$' <<< "$types") \
+        || type=$(head -n1 <<< "$types")
+    [[ -n "$type" ]] || return 1
+    wl-paste "$@" --no-newline --type "$type" > "$file" 2>/dev/null || return 1
+    printf '%s' "$type"
+}
+
+paste_text() {
+    local keys clip_type prim_type new="$STATE_DIR/clip-new"
+    command -v wl-copy > /dev/null && [[ -n "$WAYLAND_DISPLAY" ]] || return 1
+    case "${PASTE_KEY,,}" in
+        ctrl+v)       keys=(29:1 47:1 47:0 29:0) ;;
+        ctrl+shift+v) keys=(29:1 42:1 47:1 47:0 42:0 29:0) ;;
+        *)            keys=(42:1 110:1 110:0 42:0) ;;   # shift+insert
+    esac
+
+    clip_type=$(clip_save "$STATE_DIR/clip-old")
+    prim_type=$(clip_save "$STATE_DIR/prim-old" --primary)
+
+    # Shift+Insert reads the clipboard in most applications but the primary
+    # selection in terminals, so set both.
+    printf '%s ' "$1" > "$new"
+    clip_set "$new" --type text/plain || return 1
+    clip_set "$new" --type text/plain --primary
+    for _ in {1..40}; do
+        wl-paste --no-newline 2>/dev/null | cmp -s - "$new" && break
+        sleep 0.025
+    done
+
+    ydotool key "${keys[@]}" || return 1
+
+    # Give the application time to fetch the text, then put back what was
+    # there before.
+    sleep 0.4
+    [[ -n "$clip_type" ]] && clip_set "$STATE_DIR/clip-old" --type "$clip_type"
+    [[ -n "$prim_type" ]] && clip_set "$STATE_DIR/prim-old" --type "$prim_type" --primary
+    return 0
+}
+
+output_text() {
+    local text=$1 mode=${OUTPUT,,}
+    if [[ "$mode" == auto ]]; then
+        (( ${#text} >= PASTE_MIN_CHARS )) && mode=paste || mode=type
+    fi
+    if [[ "$mode" == paste ]]; then
+        paste_text "$text" && return 0
+        # No clipboard tool: typing still gets the text there.
+    fi
+    type_text "$text"
+}
+
+# --- stopping ----------------------------------------------------------------
+
 stop_and_transcribe() {
-    local wav text status
+    local wav text raw status size duration audio stamp
     wav=$(cat "$WAV_FILE" 2>/dev/null)
     rm -f "$WAV_FILE"
 
@@ -133,9 +310,9 @@ stop_and_transcribe() {
     status=$?
 
     stop_units "$SERVER_UNIT"
-    rm -f "$wav"
 
     if (( status != 0 )); then
+        rm -f "$wav"
         notify "Transcription failed, see $STATE_DIR/server.log" dialog-error 5000
         return 1
     fi
@@ -147,15 +324,71 @@ stop_and_transcribe() {
     esac
 
     if [[ -z "$text" ]]; then
+        rm -f "$wav"
         notify "Nothing recognized" mic-off
         return 0
     fi
 
-    # Read from stdin so text starting with '-' isn't parsed as an option and
-    # backslashes aren't interpreted as escapes.
-    printf '%s ' "$text" | ydotool type -d "$KEY_DELAY" -H "$KEY_DELAY" -f -
+    raw=$text
+    text=$(run_hook "$raw")
+    if [[ -z "$text" ]]; then
+        rm -f "$wav"
+        notify "Nothing to output" mic-off
+        return 0
+    fi
+
+    # Everything is saved before any output is attempted, so the text can be
+    # recovered if it ends up in the wrong window or the output fails.
+    printf '%s\n' "$text" > "$LAST_FILE"
+
+    # 16 kHz mono s16 after a 44-byte header: 3200 bytes per 0.1 s.
+    size=$(stat -c %s "$wav")
+    duration=$(( (size - 44) / 3200 ))
+    duration="$(( duration / 10 )).$(( duration % 10 ))"
+
+    audio=""
+    if [[ "$KEEP_AUDIO" == 1 ]]; then
+        stamp=$(date +%Y%m%d-%H%M%S)
+        if mkdir -p "$AUDIO_DIR" && mv "$wav" "$AUDIO_DIR/$stamp.wav"; then
+            audio="$AUDIO_DIR/$stamp.wav"
+            # The transcript next to the recording keeps the pair together
+            # even after the history entry is gone.
+            printf '%s\n' "$text" > "$AUDIO_DIR/$stamp.txt"
+        fi
+    fi
+    rm -f "$wav"
+
+    append_history "$text" "$raw" "$audio" "$duration"
+
+    if ! output_text "$text"; then
+        notify "Could not output the text; it is saved in $LAST_FILE" dialog-error 6000
+        return 1
+    fi
     notify "Done" mic-off 1000
 }
+
+output_last() {
+    local text
+    text=$(cat "$LAST_FILE" 2>/dev/null)
+    if [[ -z "$text" ]]; then
+        notify "No previous transcript" mic-off
+        return 0
+    fi
+    output_text "$text" \
+        || notify "Could not output the text; it is saved in $LAST_FILE" dialog-error 6000
+}
+
+case "${1:-}" in
+    ""|--last) ;;
+    -h|--help)
+        echo "Usage: whisper-dictate-toggle [--last]"
+        echo "  (no option)  start recording, or stop and output the transcript"
+        echo "  --last       output the last transcript again"
+        exit 0 ;;
+    *)
+        echo "whisper-dictate-toggle: unknown option: $1" >&2
+        exit 2 ;;
+esac
 
 # Only one instance at a time: presses while transcribing are ignored rather
 # than starting a new recording halfway through.
@@ -165,7 +398,9 @@ if ! flock -n 9; then
     exit 0
 fi
 
-if unit_active "$REC_UNIT"; then
+if [[ "${1:-}" == --last ]]; then
+    output_last
+elif unit_active "$REC_UNIT"; then
     stop_and_transcribe
     stop_units "$OVERLAY_UNIT"
 else
